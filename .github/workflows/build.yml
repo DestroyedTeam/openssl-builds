@@ -66,15 +66,15 @@ jobs:
             echo "=== Verifying ${out} ==="
             codesign --verify --strict --verbose=2 "$out"
             test "$(lipo -archs "$out")" = "$expected_arch"
-            otool -D "$out" | grep -Fq "@rpath/libcrypto.3.dylib"
-            otool -l "$out" | grep -Fq "minos 11.0"
+            otool -D "$out" | grep -F "@rpath/libcrypto.3.dylib" >/dev/null
+            otool -l "$out" | grep -F "minos 11.0" >/dev/null
             otool -L "$out"
-            strings "$out" | grep -Fq "OpenSSL ${OPENSSL_VERSION}"
+            grep -aF "OpenSSL ${OPENSSL_VERSION}" "$out" >/dev/null
             nist_count="$(nm -gU "$out" | grep -c ecp_nistz256)"
             echo "ecp_nistz256 global symbols: ${nist_count}"
             test "$nist_count" -ge 10
             for sym in _EC_POINT_mul _BN_priv_rand_range _BN_clear_free _EC_POINT_oct2point; do
-              nm -gU "$out" | grep -Eq " ${sym}\$"
+              nm -gU "$out" | grep -E " ${sym}\$" >/dev/null
             done
           }
 
@@ -143,13 +143,13 @@ jobs:
                 chmod 0644 "$out"
 
                 echo "=== Verifying ${out} ==="
-                "$readelf_bin" -d "$out" | grep -Fq "libcrypto.so.3"
-                strings "$out" | grep -Fq "OpenSSL ${OPENSSL_VERSION}"
+                "$readelf_bin" -d "$out" | grep -F "libcrypto.so.3" >/dev/null
+                grep -aF "OpenSSL ${OPENSSL_VERSION}" "$out" >/dev/null
                 nist_count="$("$readelf_bin" -sW "$out" | grep -c ecp_nistz256)"
                 echo "ecp_nistz256 symtab symbols: ${nist_count}"
                 test "$nist_count" -ge 10
                 for sym in EC_POINT_mul BN_priv_rand_range BN_clear_free EC_POINT_oct2point; do
-                  "$readelf_bin" -sW "$out" | grep -Eq "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+${sym}(@|\$)"
+                  "$readelf_bin" -sW "$out" | grep -E "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+${sym}(@|\$)" >/dev/null
                 done
                 echo "GLIBC versions referenced:"
                 "$readelf_bin" -V "$out" | grep -oE "GLIBC_[0-9.]+" | sort -uV || true
@@ -176,7 +176,7 @@ jobs:
         with:
           arch: x64
 
-      - name: Ensure Strawberry Perl and NASM are on PATH
+      - name: Ensure Strawberry Perl, NASM, and jom are on PATH
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -187,6 +187,9 @@ jobs:
             if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
               choco install nasm -y --no-progress
             }
+          }
+          if (-not (Get-Command jom -ErrorAction SilentlyContinue)) {
+            choco install jom -y --no-progress
           }
           $prepend = @()
           if (Test-Path "C:\Strawberry\perl\bin") { $prepend += "C:\Strawberry\perl\bin" }
@@ -220,8 +223,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Configure failed ($LASTEXITCODE)" }
             nmake build_generated
             if ($LASTEXITCODE -ne 0) { throw "nmake build_generated failed ($LASTEXITCODE)" }
-            nmake libcrypto-3-x64.dll
-            if ($LASTEXITCODE -ne 0) { throw "nmake libcrypto-3-x64.dll failed ($LASTEXITCODE)" }
+            $env:CL = "/FS"
+            jom /J $env:NUMBER_OF_PROCESSORS /NOLOGO libcrypto-3-x64.dll
+            if ($LASTEXITCODE -ne 0) { throw "jom libcrypto-3-x64.dll failed ($LASTEXITCODE)" }
             if (-not (Test-Path "crypto\ec\libcrypto-shlib-ecp_nistz256-x86_64.obj")) {
               $nistObjs = Get-ChildItem -Recurse -Filter "*ecp_nistz256*.obj"
               if ($nistObjs.Count -eq 0) {
