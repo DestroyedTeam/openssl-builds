@@ -54,6 +54,7 @@ jobs:
 
             pushd "build-${target}" >/dev/null
             MACOSX_DEPLOYMENT_TARGET=11.0 ./Configure "$cfg" shared no-tests no-docs no-apps -mmacosx-version-min=11.0
+            make -j"$jobs" build_generated
             make -j"$jobs" libcrypto.3.dylib
             popd >/dev/null
 
@@ -134,6 +135,7 @@ jobs:
                 else
                   ./Configure "$cfg" shared no-tests no-docs no-apps
                 fi
+                make -j"$jobs" build_generated
                 make -j"$jobs" libcrypto.so.3
                 popd >/dev/null
 
@@ -216,8 +218,10 @@ jobs:
           try {
             perl Configure VC-WIN64A shared no-tests no-docs no-apps
             if ($LASTEXITCODE -ne 0) { throw "Configure failed ($LASTEXITCODE)" }
+            nmake build_generated
+            if ($LASTEXITCODE -ne 0) { throw "nmake build_generated failed ($LASTEXITCODE)" }
             nmake libcrypto-3-x64.dll
-            if ($LASTEXITCODE -ne 0) { throw "nmake failed ($LASTEXITCODE)" }
+            if ($LASTEXITCODE -ne 0) { throw "nmake libcrypto-3-x64.dll failed ($LASTEXITCODE)" }
             if (-not (Test-Path "crypto\ec\libcrypto-shlib-ecp_nistz256-x86_64.obj")) {
               $nistObjs = Get-ChildItem -Recurse -Filter "*ecp_nistz256*.obj"
               if ($nistObjs.Count -eq 0) {
