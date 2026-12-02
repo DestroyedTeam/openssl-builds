@@ -114,7 +114,7 @@ jobs:
               apt-get update
               apt-get install -y --no-install-recommends \
                 build-essential perl binutils \
-                gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+                gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu libc6-dev-arm64-cross
 
               jobs="$(nproc)"
 
