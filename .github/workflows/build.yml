@@ -1,0 +1,340 @@
+name: Build and Release OpenSSL libcrypto
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      openssl_version:
+        description: 'Official OpenSSL release version (e.g. 3.6.3)'
+        required: true
+        default: '3.6.3'
+      openssl_sha256:
+        description: 'Official OpenSSL source tarball SHA-256'
+        required: true
+        default: '243a86649cf6f23eeb6a2ff2456e09e5d77dd9018a54d3d96b0c6bdd6ba6c7f1'
+
+permissions:
+  contents: read
+
+env:
+  OPENSSL_VERSION: ${{ inputs.openssl_version || '3.6.3' }}
+  OPENSSL_SHA256: ${{ inputs.openssl_sha256 || '243a86649cf6f23eeb6a2ff2456e09e5d77dd9018a54d3d96b0c6bdd6ba6c7f1' }}
+
+jobs:
+  macos:
+    name: Build macOS (arm64 + x64)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Download and verify official OpenSSL source
+        run: |
+          set -euo pipefail
+          url="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          curl -fL --retry 3 -o openssl.tar.gz "$url"
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | shasum -a 256 -c -
+
+      - name: Build and verify macos-arm64 and macos-x64 libcrypto
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          jobs="$(sysctl -n hw.ncpu)"
+
+          build_target() {
+            local target="$1"
+            local cfg="$2"
+            local expected_arch="$3"
+            local out="dist/libcrypto-${OPENSSL_VERSION}-${target}.dylib"
+
+            rm -rf "build-${target}"
+            mkdir -p "build-${target}"
+            tar -xzf openssl.tar.gz -C "build-${target}" --strip-components=1
+
+            pushd "build-${target}" >/dev/null
+            MACOSX_DEPLOYMENT_TARGET=11.0 ./Configure "$cfg" shared no-tests no-docs no-apps -mmacosx-version-min=11.0
+            make -j"$jobs" libcrypto.3.dylib
+            popd >/dev/null
+
+            cp "build-${target}/libcrypto.3.dylib" "$out"
+            chmod 0644 "$out"
+            install_name_tool -id "@rpath/libcrypto.3.dylib" "$out"
+            codesign --force --sign - --identifier "libcrypto.3.dylib" "$out"
+
+            echo "=== Verifying ${out} ==="
+            codesign --verify --strict --verbose=2 "$out"
+            test "$(lipo -archs "$out")" = "$expected_arch"
+            otool -D "$out" | grep -Fq "@rpath/libcrypto.3.dylib"
+            otool -l "$out" | grep -Fq "minos 11.0"
+            otool -L "$out"
+            strings "$out" | grep -Fq "OpenSSL ${OPENSSL_VERSION}"
+            nist_count="$(nm -gU "$out" | grep -c ecp_nistz256)"
+            echo "ecp_nistz256 global symbols: ${nist_count}"
+            test "$nist_count" -ge 10
+            for sym in _EC_POINT_mul _BN_priv_rand_range _BN_clear_free _EC_POINT_oct2point; do
+              nm -gU "$out" | grep -Eq " ${sym}\$"
+            done
+          }
+
+          build_target macos-arm64 darwin64-arm64-cc arm64
+          build_target macos-x64 darwin64-x86_64-cc x86_64
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libcrypto-macos
+          path: dist/libcrypto-*.dylib
+          if-no-files-found: error
+
+  linux:
+    name: Build Linux (x64 + arm64, glibc 2.31)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Download and verify official OpenSSL source
+        run: |
+          set -euo pipefail
+          url="https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
+          curl -fL --retry 3 -o openssl.tar.gz "$url"
+          echo "${OPENSSL_SHA256}  openssl.tar.gz" | sha256sum -c -
+
+      - name: Build and verify linux-x64 and linux-arm64 in Ubuntu 20.04 container
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          docker run --rm \
+            -e OPENSSL_VERSION="${OPENSSL_VERSION}" \
+            -v "$PWD:/work" \
+            -w /work \
+            ubuntu:20.04 \
+            bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                build-essential perl binutils \
+                gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+
+              jobs="$(nproc)"
+
+              build_target() {
+                local target="$1"
+                local cfg="$2"
+                local cross="$3"
+                local readelf_bin="$4"
+                local out="dist/libcrypto-${OPENSSL_VERSION}-${target}.so"
+
+                rm -rf "build-${target}"
+                mkdir -p "build-${target}"
+                tar -xzf openssl.tar.gz -C "build-${target}" --strip-components=1
+
+                pushd "build-${target}" >/dev/null
+                if [ -n "$cross" ]; then
+                  ./Configure "$cfg" --cross-compile-prefix="$cross" shared no-tests no-docs no-apps
+                else
+                  ./Configure "$cfg" shared no-tests no-docs no-apps
+                fi
+                make -j"$jobs" libcrypto.so.3
+                popd >/dev/null
+
+                cp "build-${target}/libcrypto.so.3" "$out"
+                chmod 0644 "$out"
+
+                echo "=== Verifying ${out} ==="
+                "$readelf_bin" -d "$out" | grep -Fq "libcrypto.so.3"
+                strings "$out" | grep -Fq "OpenSSL ${OPENSSL_VERSION}"
+                nist_count="$("$readelf_bin" -sW "$out" | grep -c ecp_nistz256)"
+                echo "ecp_nistz256 symtab symbols: ${nist_count}"
+                test "$nist_count" -ge 10
+                for sym in EC_POINT_mul BN_priv_rand_range BN_clear_free EC_POINT_oct2point; do
+                  "$readelf_bin" -sW "$out" | grep -Eq "FUNC[[:space:]]+GLOBAL[[:space:]]+DEFAULT[[:space:]]+[0-9]+[[:space:]]+${sym}(@|\$)"
+                done
+                echo "GLIBC versions referenced:"
+                "$readelf_bin" -V "$out" | grep -oE "GLIBC_[0-9.]+" | sort -uV || true
+              }
+
+              build_target linux-x64 linux-x86_64 "" readelf
+              build_target linux-arm64 linux-aarch64 "aarch64-linux-gnu-" aarch64-linux-gnu-readelf
+            '
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: libcrypto-linux
+          path: dist/libcrypto-*.so
+          if-no-files-found: error
+
+  windows:
+    name: Build Windows (x64, MSVC + NASM)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Strawberry Perl and NASM are on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path "C:\Strawberry\perl\bin\perl.exe")) {
+            choco install strawberryperl -y --no-progress
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\NASM\nasm.exe")) {
+              choco install nasm -y --no-progress
+            }
+          }
+          $prepend = @()
+          if (Test-Path "C:\Strawberry\perl\bin") { $prepend += "C:\Strawberry\perl\bin" }
+          if (Test-Path "C:\Program Files\NASM") { $prepend += "C:\Program Files\NASM" }
+          foreach ($dir in $prepend) {
+            Add-Content -Path $env:GITHUB_PATH -Value $dir
+          }
+
+      - name: Download, build, and verify windows-x64 libcrypto
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $env:PATH = "C:\Strawberry\perl\bin;C:\Program Files\NASM;$env:PATH"
+          perl -v
+          nasm -v
+
+          $ver = $env:OPENSSL_VERSION
+          $url = "https://github.com/openssl/openssl/releases/download/openssl-$ver/openssl-$ver.tar.gz"
+          curl.exe -fL --retry 3 -o openssl.tar.gz $url
+          $actual = (Get-FileHash -Path openssl.tar.gz -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:OPENSSL_SHA256.ToLowerInvariant()) {
+            throw "SHA-256 mismatch: expected $($env:OPENSSL_SHA256), got $actual"
+          }
+
+          New-Item -ItemType Directory -Force -Path build-windows-x64, dist | Out-Null
+          tar.exe -xzf openssl.tar.gz -C build-windows-x64 --strip-components=1
+
+          Push-Location build-windows-x64
+          try {
+            perl Configure VC-WIN64A shared no-tests no-docs no-apps
+            if ($LASTEXITCODE -ne 0) { throw "Configure failed ($LASTEXITCODE)" }
+            nmake libcrypto-3-x64.dll
+            if ($LASTEXITCODE -ne 0) { throw "nmake failed ($LASTEXITCODE)" }
+            if (-not (Test-Path "crypto\ec\libcrypto-shlib-ecp_nistz256-x86_64.obj")) {
+              $nistObjs = Get-ChildItem -Recurse -Filter "*ecp_nistz256*.obj"
+              if ($nistObjs.Count -eq 0) {
+                throw "Missing compiled ecp_nistz256 x86_64 assembly object"
+              }
+              Write-Host "Found nistz256 obj: $($nistObjs.FullName)"
+            }
+          } finally {
+            Pop-Location
+          }
+
+          $out = "dist\libcrypto-$ver-windows-x64.dll"
+          Copy-Item "build-windows-x64\libcrypto-3-x64.dll" $out -Force
+
+          Write-Host "=== Verifying $out ==="
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $out))
+          $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $ascii.Contains("OpenSSL $ver")) {
+            throw "Embedded OpenSSL $ver version string missing"
+          }
+          $exports = (& dumpbin /exports $out) -join "`n"
+          foreach ($sym in @("EC_POINT_mul", "BN_priv_rand_range", "BN_clear_free", "EC_POINT_oct2point")) {
+            if ($exports -notmatch "\b$sym\b") {
+              throw "Missing exported symbol: $sym"
+            }
+          }
+          & dumpbin /dependents $out
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libcrypto-windows
+          path: dist/libcrypto-*.dll
+          if-no-files-found: error
+
+  release:
+    name: Publish OpenSSL libcrypto Release
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all built libraries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Verify all 5 desktop targets and compute SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd artifacts
+          expected=(
+            "libcrypto-${OPENSSL_VERSION}-macos-arm64.dylib"
+            "libcrypto-${OPENSSL_VERSION}-macos-x64.dylib"
+            "libcrypto-${OPENSSL_VERSION}-linux-x64.so"
+            "libcrypto-${OPENSSL_VERSION}-linux-arm64.so"
+            "libcrypto-${OPENSSL_VERSION}-windows-x64.dll"
+          )
+          for f in "${expected[@]}"; do
+            test -s "$f"
+          done
+          sha256sum "${expected[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Generate GitHub SLSA build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            artifacts/libcrypto-${{ env.OPENSSL_VERSION }}-macos-arm64.dylib
+            artifacts/libcrypto-${{ env.OPENSSL_VERSION }}-macos-x64.dylib
+            artifacts/libcrypto-${{ env.OPENSSL_VERSION }}-linux-x64.so
+            artifacts/libcrypto-${{ env.OPENSSL_VERSION }}-linux-arm64.so
+            artifacts/libcrypto-${{ env.OPENSSL_VERSION }}-windows-x64.dll
+            artifacts/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${OPENSSL_VERSION}"
+          python3 - <<'PY'
+          import os, pathlib
+          ver = os.environ["OPENSSL_VERSION"]
+          sha = os.environ["OPENSSL_SHA256"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          run_id = os.environ["GITHUB_RUN_ID"]
+          sums = pathlib.Path("artifacts/SHA256SUMS").read_text(encoding="utf-8").strip()
+          lines = [
+              f"Standalone OpenSSL `{ver}` `libcrypto` shared libraries built directly from the official OpenSSL release tarball (`sha256:{sha}`) via DestroyedTeam GitHub Actions workflow run [`{run_id}`](https://github.com/{repo}/actions/runs/{run_id}).",
+              "",
+              "### Verification",
+              f"- Official OpenSSL `{ver}` source tarball SHA-256 verified before compilation.",
+              "- Constant-time P-256 assembly (`ecp_nistz256`) compiled and verified on all five targets.",
+              "- Required SPAKE2 symbols exported on all five targets (`EC_POINT_mul`, `BN_priv_rand_range`, `BN_clear_free`, `EC_POINT_oct2point`).",
+              "- macOS dylibs verified for `@rpath/libcrypto.3.dylib`, `minos 11.0`, and valid ad-hoc signature.",
+              "- Linux shared libraries built on Ubuntu 20.04 (glibc 2.31 baseline) with `SONAME=libcrypto.so.3`.",
+              "",
+              "### SHA256SUMS",
+              "```",
+              sums,
+              "```",
+              "",
+          ]
+          pathlib.Path("release-notes.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" artifacts/libcrypto-* artifacts/SHA256SUMS --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$tag" --title "OpenSSL ${OPENSSL_VERSION}" --notes-file release-notes.md --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$tag" artifacts/libcrypto-* artifacts/SHA256SUMS \
+              --title "OpenSSL ${OPENSSL_VERSION}" \
+              --notes-file release-notes.md \
+              --repo "$GITHUB_REPOSITORY"
+          fi
